@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 REPO="Khalif-abd/ip-manager"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 STATE_DIR=/var/lib/ip-manager
@@ -1069,16 +1069,36 @@ np_mkroot(){
       skip=0
       if [[ -n $mode && $mode != @live ]]; then for x in "${NP_EXCLUDE[@]}"; do [[ $f == "$x" ]] && skip=1; done; fi
       ((skip)) && continue
-      cp -p -- "$f" "$root$d/" || return 1
+      # 600 like netplan expects: provider files are often 644, which only adds a noisy warning here
+      install -m 600 -- "$f" "$root$d/" || return 1
     done
   done
   if [[ -n $mode && $mode != @live ]]; then install -m 600 -- "$mode" "$root$NETPLAN_FILE" || return 1; fi
   return 0
 }
 np_generate_root(){
-  local root=$1 g
+  local root=$1 g rc
   # The generator binary is called directly: `netplan generate --root-dir` still runs `systemctl daemon-reload` on 24.04.
-  if g=$(np_generator); then "$g" --root-dir "$root"; else netplan generate --root-dir "$root"; fi
+  if g=$(np_generator); then
+    "$g" --root-dir "$root"; rc=$?
+    # A real config error is rc=1 and is returned as is.
+    ((rc < 128)) && return "$rc"
+    # Some netplan builds abort with --root-dir outside systemd-generator mode
+    # (gen-openvswitch.c: assertion generator_dir != NULL) — seen on Cherry superb-sunbeam.
+    # The CLI `netplan generate` calls the same binary the same way, so it would crash too.
+    # Instead: strict validation with `netplan get` (rc!=0 on any config error), then the generator
+    # in systemd-generator mode (as at boot: argv[0] under system-generators/ + 3 output dirs),
+    # which writes the same files under $root/run for the before/after comparison.
+    echo "ip-manager: генератор netplan аварийно завершился (rc=$rc) — проверка через «netplan get» и режим systemd-генератора" >&2
+    rm -rf -- "$root/run"
+    netplan get --root-dir "$root" >/dev/null || return 1
+    local gd="$root.sysgen"
+    rm -rf -- "$gd"; mkdir -p "$gd/usr/lib/systemd/system-generators" "$gd/normal" "$gd/early" "$gd/late" || return 1
+    ln -s "$g" "$gd/usr/lib/systemd/system-generators/netplan" || return 1
+    "$gd/usr/lib/systemd/system-generators/netplan" --root-dir "$root" "$gd/normal" "$gd/early" "$gd/late"
+    return $?
+  fi
+  netplan generate --root-dir "$root"
 }
 np_prepare(){
   [[ -n $NP_BASE ]] && return 0

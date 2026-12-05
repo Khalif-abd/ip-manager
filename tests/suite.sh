@@ -560,6 +560,38 @@ out_hasnt '✅|🌐|📋' "NO_COLOR: без emoji"
 run script -qec "TERM=xterm bash $SRC/ip-manager.sh list" /dev/null </dev/null
 out_has '🌐|📋' "терминал: с emoji"
 
+# ---------------------------------------------------------------------------------------------
+case_ "21 генератор netplan падает вне systemd (assert generator_dir, superb-sunbeam)"
+env_up
+GEN=/usr/libexec/netplan/generate
+if [[ -x $GEN ]]; then
+  mv "$GEN" "$GEN.real"
+  # Как на сервере: с --root-dir без каталогов генератора — abort; в режиме systemd-генератора — работает
+  cat >"$GEN" <<EOS
+#!/bin/bash
+if [[ \$1 == --root-dir && \$# -le 2 ]]; then echo "ERROR:../src/gen-openvswitch.c:536: assertion failed: (generator_dir != NULL)" >&2; kill -ABRT \$\$; fi
+exec -a "\$0" $GEN.real "\$@"
+EOS
+  chmod 755 "$GEN"
+  F=$(fp)
+  ipm add 84.32.223.184/29 --gw 84.32.223.185 --dry-run
+  rc_is 0 "dry-run проходит: проверка через netplan get и режим systemd-генератора"
+  out_has '84\.32\.223\.186/32' "план построен"
+  [[ $(fp) == "$F" ]] && ok "ничего не изменено" || bad "dry-run что-то изменил"
+  ipm add 84.32.223.184/29 --gw 84.32.223.185 --yes
+  rc_is 0 "применение тоже проходит"
+  check "адрес добавлен" has_addr bond0 84.32.223.186/32
+  # настоящая ошибка конфига по-прежнему отказ, а не повтор
+  printf '#!/bin/bash\necho "Error in network definition" >&2\nexit 1\n' >"$GEN"
+  ipm add 198.51.100.7 --dry-run --no-arp
+  rc_fail "ошибка конфига (rc=1) — отказ"
+  out_has 'не проходит netplan generate' "отказ именно из-за проверки netplan"
+  out_hasnt 'аварийно завершился' "повтора не было"
+  mv "$GEN.real" "$GEN"
+else
+  ok "генератора $GEN нет в образе — пропуск"
+fi
+
 env_down
 printf '\n==================================================\n'
 printf 'ИТОГО: пройдено %d, провалено %d\n' "$PASS" "$FAIL"
